@@ -1,101 +1,75 @@
-import pandas as pd
+"""데이터 분포, 단어 구름, 모델 성능 비교 그래프를 PNG로 저장합니다."""
+import json
+import sys
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')  # 창을 띄우지 않고 파일로만 저장
 import matplotlib.pyplot as plt
+import pandas as pd
 import seaborn as sns
 from wordcloud import WordCloud
-import json
-import os
 
-# 현재 스크립트 파일의 디렉토리 경로
-current_directory = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / 'data' / 'spam_cleaned.csv'
+RESULTS_PATH = BASE_DIR / 'results.json'
 
-# 파일 경로 설정
-cleaned_csv_path = os.path.join(current_directory, 'data', 'spam_cleaned.csv')
-results_json_path = os.path.join(current_directory, 'results.json')
 
-# 1. 데이터 불러오기
-try:
-    df = pd.read_csv(cleaned_csv_path, encoding='utf-8-sig')
-except FileNotFoundError:
-    print(f"오류: {cleaned_csv_path} 파일을 찾을 수 없습니다. preprocess.py를 먼저 실행해주세요.")
-    exit()
+def save(fig, name):
+    fig.tight_layout()
+    fig.savefig(BASE_DIR / name)
+    plt.close(fig)
+    print(f'{name} 저장 완료')
 
-print("데이터 불러오기 성공.")
 
-# 데이터 정리 (NaN 값 제거 및 문자열 변환)
-df = df.dropna(subset=['Message', 'Category'])
-df['Message'] = df['Message'].astype(str)
+def plot_distribution(df):
+    fig, ax = plt.subplots(figsize=(6, 4))
+    sns.countplot(x='Category', data=df, ax=ax)
+    ax.set(title='Distribution of Ham vs Spam Messages', xlabel='Category', ylabel='Number of Messages')
+    save(fig, 'ham_spam_distribution.png')
 
-# 2. 클래스 분포 시각화 (Ham vs Spam)
-plt.figure(figsize=(6, 4))
-sns.countplot(x='Category', data=df)
-plt.title('Distribution of Ham vs Spam Messages')
-plt.xlabel('Category')
-plt.ylabel('Number of Messages')
-plt.savefig(os.path.join(current_directory, 'ham_spam_distribution.png'))
-plt.close()
-print("'ham_spam_distribution.png' 저장 완료.")
 
-# 3. 단어 구름 (Word Cloud) 생성
-# Ham 메시지 단어 구름
-ham_messages = ' '.join(df[df['Category'] == 'ham']['Message'].astype(str))
-wordcloud_ham = WordCloud(width=800, height=400, background_color='white').generate(ham_messages)
-plt.figure(figsize=(10, 5))
-plt.imshow(wordcloud_ham, interpolation='bilinear')
-plt.axis('off')
-plt.title('Word Cloud for Ham Messages')
-plt.savefig(os.path.join(current_directory, 'wordcloud_ham.png'))
-plt.close()
-print("'wordcloud_ham.png' 저장 완료.")
+def plot_wordclouds(df):
+    for category in ('ham', 'spam'):
+        text = ' '.join(df.loc[df['Category'] == category, 'Message'])
+        cloud = WordCloud(width=800, height=400, background_color='white').generate(text)
+        fig, ax = plt.subplots(figsize=(10, 5))
+        ax.imshow(cloud, interpolation='bilinear')
+        ax.axis('off')
+        ax.set_title(f'Word Cloud for {category.capitalize()} Messages')
+        save(fig, f'wordcloud_{category}.png')
 
-# Spam 메시지 단어 구름
-spam_messages = ' '.join(df[df['Category'] == 'spam']['Message'].astype(str))
-wordcloud_spam = WordCloud(width=800, height=400, background_color='white').generate(spam_messages)
-plt.figure(figsize=(10, 5))
-plt.imshow(wordcloud_spam, interpolation='bilinear')
-plt.axis('off')
-plt.title('Word Cloud for Spam Messages')
-plt.savefig(os.path.join(current_directory, 'wordcloud_spam.png'))
-plt.close()
-print("'wordcloud_spam.png' 저장 완료.")
 
-# 4. 모델 성능 비교 시각화 (초기에는 빈 그래프, nb.py 실행 후 업데이트)
-# results.json 파일이 존재하면 읽어서 그래프 생성
-if os.path.exists(results_json_path):
-    with open(results_json_path, 'r', encoding='utf-8') as f:
-        results = json.load(f)
-
-    models = list(results.keys())
-    accuracies = [results[model]['accuracy'] for model in models]
-    f1_scores = [results[model]['f1_score'] for model in models]
-
-    x = range(len(models))
-    width = 0.35
+def plot_results():
+    if not RESULTS_PATH.exists():
+        print('results.json이 없어서 성능 그래프는 건너뜁니다. (python nb.py 먼저 실행)')
+        return
+    results = json.loads(RESULTS_PATH.read_text(encoding='utf-8'))
+    metrics = [('accuracy', 'Accuracy'), ('f1_score', 'F1 (weighted)'), ('spam_recall', 'Spam recall')]
+    models = list(results)
+    width = 0.8 / len(metrics)
 
     fig, ax = plt.subplots(figsize=(8, 5))
-    rects1 = ax.bar([i - width/2 for i in x], accuracies, width, label='Accuracy')
-    rects2 = ax.bar([i + width/2 for i in x], f1_scores, width, label='F1 Score')
+    for i, (key, label) in enumerate(metrics):
+        xs = [m + (i - (len(metrics) - 1) / 2) * width for m in range(len(models))]
+        bars = ax.bar(xs, [results[m].get(key, 0) for m in models], width, label=label)
+        ax.bar_label(bars, fmt='%.3f', fontsize=8)
+    ax.set(title='Model Performance Comparison', ylabel='Score', ylim=(0.6, 1.08))
+    ax.set_xticks(range(len(models)), models)
+    ax.legend(loc='upper center', ncols=3)
+    save(fig, 'model_performance_comparison.png')
 
-    ax.set_ylabel('Score')
-    ax.set_title('Model Performance Comparison')
-    ax.set_xticks(x)
-    ax.set_xticklabels(models)
-    ax.legend()
-    ax.set_ylim(0.8, 1.0) # 성능 지표 범위 조정
 
-    def autolabel(rects):
-        for rect in rects:
-            height = rect.get_height()
-            ax.annotate(f'{height:.4f}', xy=(rect.get_x() + rect.get_width() / 2, height),
-                        xytext=(0, 3), textcoords="offset points", ha='center', va='bottom')
+def main():
+    if not DATA_PATH.exists():
+        sys.exit(f'{DATA_PATH.name}이 없습니다. python preprocess.py 를 먼저 실행해 주세요.')
+    df = pd.read_csv(DATA_PATH, encoding='utf-8-sig').dropna(subset=['Category', 'Message'])
+    df['Message'] = df['Message'].astype(str)
 
-    autolabel(rects1)
-    autolabel(rects2)
+    plot_distribution(df)
+    plot_wordclouds(df)
+    plot_results()
 
-    fig.tight_layout()
-    plt.savefig(os.path.join(current_directory, 'model_performance_comparison.png'))
-    plt.close()
-    print("'model_performance_comparison.png' 저장 완료.")
-else:
-    print(f"'results.json' 파일을 찾을 수 없습니다. 모델 성능 비교 그래프는 nb.py 실행 후 생성됩니다.")
 
-print("\n시각화 스크립트 실행 완료.")
+if __name__ == '__main__':
+    main()

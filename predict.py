@@ -1,102 +1,55 @@
-import joblib
-import os
+"""저장된 모델로 영어 문장이 스팸인지 분류합니다.
+
+사용법:
+    python predict.py                          # 대화형으로 여러 문장 입력
+    python predict.py "WINNER! Claim your prize now"   # 한 문장만 바로 분류
+"""
 import sys
-import io
-import re
-import nltk
-from nltk.corpus import stopwords
-from nltk.stem import PorterStemmer
+from pathlib import Path
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+import joblib
 
-# NLTK 데이터 확인 (필요시 다운로드)
-try:
-    nltk.data.find('corpora/stopwords')
-except LookupError:
-    nltk.download('stopwords')
+from text_utils import clean_text
 
-# 텍스트 전처리 함수 (preprocess.py와 동일)
-def clean_text(text):
-    # 1. 소문자 변환
-    text = text.lower()
+MODEL_PATH = Path(__file__).resolve().parent / 'spam_model.joblib'
 
-    # 2. URL 대체
-    text = re.sub(r'http\S+|www\S+|https\S+', '_URL_', text)
 
-    # 3. 이메일 주소 대체
-    text = re.sub(r'\S*@\S*\s?', '_EMAIL_', text)
+def load_model():
+    if not MODEL_PATH.exists():
+        sys.exit('모델 파일이 없습니다. 먼저 python nb.py 로 학습해 주세요.')
+    return joblib.load(MODEL_PATH)
 
-    # 4. 전화번호 대체
-    text = re.sub(r'\b(?:\+?(\d{1,3}))?[-. (]*(\d{3})[-. )]*(\d{3})[-. ]*(\d{4})\b', '_PHONE_', text)
-    text = re.sub(r'\b\d{10,12}\b', '_PHONE_', text)
 
-    # 5. 숫자 대체
-    text = re.sub(r'\d+', '_NUMBER_', text)
+def predict_spam(model, message):
+    """(라벨, 스팸일 확률)을 돌려줍니다."""
+    spam_prob = model.predict_proba([clean_text(message)])[0][1]
+    label = 'Spam (스팸 메시지)' if spam_prob >= 0.5 else 'Ham (정상 메시지)'
+    return label, spam_prob
 
-    # 6. 구두점 및 특수 문자 제거
-    text = re.sub(r'[^a-zA-Z_ ]', '', text)
 
-    # 7. 불용어 제거
-    stop_words = set(stopwords.words('english'))
-    words = text.split()
-    words = [word for word in words if word not in stop_words]
-    text = ' '.join(words)
+def main():
+    model = load_model()
 
-    # 8. 스테밍
-    ps = PorterStemmer()
-    words = text.split()
-    words = [ps.stem(word) for word in words]
-    text = ' '.join(words)
-    
-    # 9. 여러 공백을 단일 공백으로 축소
-    text = re.sub(r'\s+', ' ', text).strip()
+    if len(sys.argv) > 1:
+        label, prob = predict_spam(model, ' '.join(sys.argv[1:]))
+        print(f'{label}  (스팸 확률 {prob:.1%})')
+        return
 
-    return text
-
-# 현재 스크립트 파일의 디렉토리 경로
-current_directory = os.path.dirname(os.path.abspath(__file__))
-
-# 저장된 모델 및 벡터라이저 파일 경로
-vectorizer_path = os.path.join(current_directory, 'tfidf_vectorizer.joblib')
-model_path = os.path.join(current_directory, 'bagging_model.joblib')
-
-# 모델 및 벡터라이저 로드
-try:
-    vectorizer = joblib.load(vectorizer_path)
-    model = joblib.load(model_path)
-    print("모델과 벡터라이저를 성공적으로 로드했습니다.")
-except FileNotFoundError:
-    print("오류: 모델 또는 벡터라이저 파일을 찾을 수 없습니다. nb.py를 먼저 실행하여 모델을 학습하고 저장해주세요.")
-    exit()
-
-# 예측 함수
-def predict_spam(message):
-    # 메시지 전처리 (훈련 시와 동일한 전처리 적용)
-    processed_message = clean_text(message)
-    print(f"전처리 전: {message}")
-    print(f"전처리 후: {processed_message}")
-    
-    # 벡터화
-    message_vec = vectorizer.transform([processed_message])
-    
-    # 예측
-    prediction = model.predict(message_vec)
-    
-    # 예측 결과 반환 (0: ham, 1: spam)
-    if prediction[0] == 0:
-        return "Ham (정상 메시지)"
-    else:
-        return "Spam (스팸 메시지)"
-
-if __name__ == "__main__":
-    print("\n--- 영어 스팸 메시지 분류기 ---")
-    print("분류하고 싶은 영어 메시지를 입력하세요. (종료하려면 'exit' 입력)")
-    
+    print('--- 영어 스팸 메시지 분류기 ---')
+    print("분류할 영어 문장을 입력하세요. (끝내려면 'exit')")
     while True:
-        user_input = input("\n메시지 입력: ")
-        if user_input.lower() == 'exit':
-            print("분류기를 종료합니다.")
+        try:
+            text = input('\n메시지 입력: ').strip()
+        except (EOFError, KeyboardInterrupt):
             break
-        
-        result = predict_spam(user_input)
-        print(f"분류 결과: {result}")
+        if text.lower() == 'exit':
+            break
+        if not text:
+            continue
+        label, prob = predict_spam(model, text)
+        print(f'분류 결과: {label}  (스팸 확률 {prob:.1%})')
+    print('분류기를 종료합니다.')
+
+
+if __name__ == '__main__':
+    main()

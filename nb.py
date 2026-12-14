@@ -1,84 +1,98 @@
-import sys
-import io
+"""스팸 분류 모델 학습·평가·저장.
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-
-import pandas as pd
-from sklearn.model_selection import train_test_split
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.naive_bayes import MultinomialNB
-from sklearn.ensemble import BaggingClassifier
-from sklearn.metrics import classification_report, f1_score, accuracy_score
-from sklearn.preprocessing import LabelEncoder
-
-import os
+예전 모델(TF-IDF 5,000단어 + 나이브 베이즈 배깅)과 개선한 모델을
+같은 학습/테스트 분할에서 비교하고, 개선 모델을 파이프라인 하나로 저장합니다.
+"""
 import json
+from pathlib import Path
+
 import joblib
+import pandas as pd
+from sklearn.ensemble import BaggingClassifier
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics import accuracy_score, classification_report, f1_score, recall_score
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, train_test_split
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.pipeline import Pipeline
 
-# 스크립트가 있는 폴더 기준으로 파일 경로를 잡음
-current_directory = os.path.dirname(os.path.abspath(__file__))
-
-# 1. 데이터 불러오기 (preprocess.py가 만든 정제 데이터 사용)
-df = pd.read_csv(os.path.join(current_directory, 'data', 'spam_cleaned.csv'), encoding='utf-8-sig')
-
-# 결측치 제거
-df.dropna(subset=['Category', 'Message'], inplace=True)
-df['Message'] = df['Message'].astype(str)
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / 'data' / 'spam_cleaned.csv'
+MODEL_PATH = BASE_DIR / 'spam_model.joblib'
+RESULTS_PATH = BASE_DIR / 'results.json'
+RANDOM_STATE = 42
 
 
-# 레이블 인코딩 ('ham' -> 0, 'spam' -> 1)
-le = LabelEncoder()
-df['Category'] = le.fit_transform(df['Category'])
+def load_data():
+    df = pd.read_csv(DATA_PATH, encoding='utf-8-sig').dropna(subset=['Category', 'Message'])
+    X = df['Message'].astype(str)
+    y = (df['Category'] == 'spam').astype(int)  # ham=0, spam=1
+    return train_test_split(X, y, test_size=0.2, random_state=RANDOM_STATE, stratify=y)
 
-X = df['Message']
-y = df['Category']
 
-# 2. 데이터 분할
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+def baseline_model():
+    """2년 전 버전 그대로: 단어 1개 단위 TF-IDF(5,000개) + 나이브 베이즈 10개 배깅."""
+    return Pipeline([
+        ('tfidf', TfidfVectorizer(stop_words='english', max_features=5000)),
+        ('clf', BaggingClassifier(estimator=MultinomialNB(), n_estimators=10,
+                                  max_samples=0.8, random_state=RANDOM_STATE, n_jobs=-1)),
+    ])
 
-# 3. 텍스트 벡터화 (TF-IDF)
-vectorizer = TfidfVectorizer(stop_words='english', max_features=5000)
-X_train_vec = vectorizer.fit_transform(X_train)
-X_test_vec = vectorizer.transform(X_test)
 
-# 4. 모델 구축 (배깅 + 나이브 베이즈)
-# 기본 모델: 다항분포 나이브 베이즈
-base_model = MultinomialNB()
+def improved_model(X_train, y_train):
+    """단어 1~2개 묶음 TF-IDF + 나이브 베이즈 1개.
 
-# 앙상블 모델: 배깅 분류기
-# n_estimators: 10개의 나이브 베이즈 모델을 사용
-# max_samples: 각 모델은 훈련 데이터의 80%를 사용 (복원 추출)
-# n_jobs=-1: 모든 CPU 코어를 사용하여 병렬 처리
-ensemble_model = BaggingClassifier(
-    estimator=base_model,
-    n_estimators=10,
-    max_samples=0.8,
-    random_state=42,
-    n_jobs=-1
-)
+    - 불용어는 전처리에서 이미 지웠으므로 TF-IDF에서 다시 지우지 않음
+    - "free entry", "call now" 같은 두 단어 묶음(bigram)까지 특징으로 사용
+    - sublinear_tf: 같은 단어가 여러 번 나와도 점수가 너무 커지지 않게 로그 스케일
+    - 스무딩 값 alpha는 학습 데이터 안에서 5겹 교차검증으로 고름 (테스트 데이터는 건드리지 않음)
+    """
+    pipe = Pipeline([
+        ('tfidf', TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)),
+        ('clf', MultinomialNB()),
+    ])
+    search = GridSearchCV(
+        pipe,
+        {'clf__alpha': [0.01, 0.03, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0]},
+        scoring='f1',  # 스팸 클래스 F1: 놓치는 스팸과 잘못 잡는 정상 문자를 같이 고려
+        cv=StratifiedKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE),
+        n_jobs=-1,
+    )
+    search.fit(X_train, y_train)
+    print(f"교차검증으로 고른 alpha: {search.best_params_['clf__alpha']}")
+    return search.best_estimator_
 
-# 5. 모델 학습
-ensemble_model.fit(X_train_vec, y_train)
 
-# 6. 모델 평가
-y_pred = ensemble_model.predict(X_test_vec)
+def evaluate(name, model, X_test, y_test):
+    y_pred = model.predict(X_test)
+    scores = {
+        'accuracy': accuracy_score(y_test, y_pred),
+        'f1_score': f1_score(y_test, y_pred, average='weighted'),
+        'spam_recall': recall_score(y_test, y_pred),
+    }
+    print(f'\n=== {name} ===')
+    print(f"정확도 {scores['accuracy']:.4f} | F1(가중 평균) {scores['f1_score']:.4f} "
+          f"| 스팸 재현율 {scores['spam_recall']:.4f}")
+    print(classification_report(y_test, y_pred, target_names=['ham', 'spam'], digits=3))
+    return scores
 
-# F1 스코어 및 정확도 계산
-accuracy = accuracy_score(y_test, y_pred)
-f1 = f1_score(y_test, y_pred, average='weighted') # 가중 평균 F1 스코어
 
-# 결과 출력
-print("=== 나이브 베이즈 앙상블(배깅) 모델 평가 결과 ===")
-print(f"정확도: {accuracy:.4f}")
-print(f"F1 스코어 (가중 평균): {f1:.4f}\n")
+def main():
+    X_train, X_test, y_train, y_test = load_data()
+    print(f'학습 {len(X_train)}건 / 테스트 {len(X_test)}건')
 
-print("상세 분류 리포트:")
-# target_names를 LabelEncoder에서 가져옴
-print(classification_report(y_test, y_pred, target_names=le.classes_))
+    baseline = baseline_model().fit(X_train, y_train)
+    improved = improved_model(X_train, y_train)
 
-# 7. 모델·벡터라이저·결과 저장 (predict.py, visualize.py에서 사용)
-joblib.dump(vectorizer, os.path.join(current_directory, 'tfidf_vectorizer.joblib'))
-joblib.dump(ensemble_model, os.path.join(current_directory, 'bagging_model.joblib'))
-with open(os.path.join(current_directory, 'results.json'), 'w', encoding='utf-8') as f:
-    json.dump({'NB + Bagging': {'accuracy': accuracy, 'f1_score': f1}}, f, ensure_ascii=False, indent=2)
-print("모델 저장 완료: tfidf_vectorizer.joblib, bagging_model.joblib, results.json")
+    results = {
+        'Before (NB + Bagging)': evaluate('예전 모델 (NB + 배깅)', baseline, X_test, y_test),
+        'After (bigram NB)': evaluate('개선 모델 (bigram TF-IDF + NB)', improved, X_test, y_test),
+    }
+
+    # 벡터라이저와 모델을 파이프라인 하나로 저장 → predict.py는 파일 하나만 불러오면 됨
+    joblib.dump(improved, MODEL_PATH)
+    RESULTS_PATH.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding='utf-8')
+    print(f'\n저장 완료: {MODEL_PATH.name}, {RESULTS_PATH.name}')
+
+
+if __name__ == '__main__':
+    main()
