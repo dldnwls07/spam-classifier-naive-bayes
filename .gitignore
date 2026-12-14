@@ -1,0 +1,21 @@
+# 학습 결과물 (nb.py 실행 시 생성)
+*.joblib
+results.json
+*.png
+
+# 원본 데이터 (직접 내려받기)
+data/spam.csv
+
+# 파이썬·에디터 찌꺼기
+__pycache__/
+*.pyc
+.venv/
+venv/
+.vscode/
+.history/
+.idea/
+.DS_Store
+
+# 환경 변수·비밀키
+.env
+*.env
